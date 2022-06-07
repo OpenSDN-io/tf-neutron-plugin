@@ -101,6 +101,34 @@ except ImportError:
 
 from neutron_plugin_contrail.common import utils
 
+from neutron_lib.api.definitions import port as port_def
+from neutron_lib.db import resource_extend
+from neutron_lib.plugins import directory
+
+
+@resource_extend.has_resource_extenders
+class PortBindingBaseMixin(object):
+
+    # Initialized by core plugin or ml2 mechanism driver(s)
+    base_binding_dict = None
+
+    def _process_portbindings_create_and_update(self, context, port_data,
+                                                port):
+        self.extend_port_dict_binding(port, None)
+
+    def extend_port_dict_binding(self, port_res, port_db):
+        if self.base_binding_dict:
+            port_res.update(self.base_binding_dict)
+
+    @staticmethod
+    @resource_extend.extends([port_def.COLLECTION_NAME])
+    def _extend_port_dict_binding(port_res, port_db):
+        plugin = directory.get_plugin()
+        if not isinstance(plugin, PortBindingBaseMixin):
+            return
+        plugin.extend_port_dict_binding(port_res, port_db)
+
+
 # Constant for max length of network interface names
 # eg 'bridge' in the Network class or 'devname' in
 # the VIF class
@@ -168,6 +196,7 @@ class HttpResponseError(Exception):
 
 class NeutronPluginContrailCoreBase(neutron_plugin_base_v2.NeutronPluginBaseV2,
                                     securitygroup.SecurityGroupPluginBase,
+                                    PortBindingBaseMixin,
                                     external_net.External_net,
                                     serviceinterface.Serviceinterface,
                                     vfbinding.Vfbinding,
