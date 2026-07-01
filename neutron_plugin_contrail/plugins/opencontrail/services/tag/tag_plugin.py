@@ -14,8 +14,66 @@
 
 from neutron_lib.plugins import directory
 from neutron_lib.db import standard_attr
+from oslo_log import log as logging
 
+from neutron.api import extensions as neutron_extensions
 from neutron.extensions import tagging
+
+LOG = logging.getLogger(__name__)
+
+
+# Stock _get_resource_info() resolves parent project_id from the neutron DB;
+# OpenSDN parents live in VNC -> parent_id=None -> every tag op 500s. Swap in a
+# VNC-aware one on the loaded controller.
+def _install_contrail_tag_controller(ext_mgr):
+    ext = ext_mgr.extensions.get('standard-attr-tag')
+    if ext is None:
+        return False
+    # neutron loads tagging.py as an anonymous module, so the routing
+    # controller isn't neutron.extensions.tagging.TaggingController; reach
+    # it via the ext.
+    controller = type(ext).get_resources.__func__.__globals__.get(
+        'TaggingController')
+    if controller is None or not hasattr(controller, '_get_resource_info'):
+        LOG.warning("contrail-tags: TaggingController not found to patch; "
+                    "neutron tag API will not work on OpenSDN")
+        return False
+
+    def _get_resource_info(self, context, kwargs):
+        # keep URL parent_id, project from context (skip stock's
+        # neutron-DB lookup)
+        for key in kwargs:
+            for parent_type in self.supported_resources:
+                if (key == self.supported_resources[parent_type] + '_id' and
+                        kwargs[key]):
+                    return tagging.ResourceInfo(
+                        context.project_id, parent_type, kwargs[key],
+                        None, None)
+        return tagging.EMPTY_RESOURCE_INFO
+
+    controller._get_resource_info = _get_resource_info
+    LOG.info("contrail-tags: installed VNC-aware TaggingController")
+    return True
+
+
+_patch_state = {'done': False}
+_orig_get_instance = (
+    neutron_extensions.PluginAwareExtensionManager.get_instance.__func__)
+
+
+def _get_instance_with_contrail_tags(cls):
+    inst = _orig_get_instance(cls)
+    if not _patch_state['done']:
+        try:
+            if _install_contrail_tag_controller(inst):
+                _patch_state['done'] = True
+        except Exception:
+            LOG.exception("contrail-tags: failed to install tag controller")
+    return inst
+
+
+neutron_extensions.PluginAwareExtensionManager.get_instance = classmethod(
+    _get_instance_with_contrail_tags)
 
 
 # Taggable resources
@@ -43,7 +101,8 @@ class TagPlugin(tagging.TagPluginBase):
         :return:
         """
         filters = {'parent_id': parent_id}
-        return self._core_plugin._list_resource('tags', context, filters)
+        # core _list_resource signature is (res_type, context, filters, fields)
+        return self._core_plugin._list_resource('tags', context, filters, None)
 
     def get_tag(self, context, parent, parent_id, id):
         """Get tag for resource.
@@ -56,12 +115,11 @@ class TagPlugin(tagging.TagPluginBase):
         :param id: Tag id
         :return:
         """
-        req_data = {'filters': {'parent_id': parent_id, 'tag': id}}
-        self._core_plugin._request_backend(context, req_data,
-                                           'tags', 'READ')
+        if id not in (self.get_tags(context, parent, parent_id) or []):
+            raise tagging.TagNotFound(tag=id)
 
     def update_tag(self, context, parent, parent_id, id):
-        """Add tag to a resource.
+        """Add a single tag to a resource, keeping existing ones.
         # PUT /v2.0/networks/{network_id}/tags/{tag}
         # id == tag
 
@@ -71,7 +129,12 @@ class TagPlugin(tagging.TagPluginBase):
         :param id: Tag name
         :return:
         """
-        return self.update_tags(context, parent, parent_id, {'tags': [id]})[0]
+        # backend CREATE replaces the whole set, so union with current tags
+        tags = list(self.get_tags(context, parent, parent_id) or [])
+        if id not in tags:
+            tags.append(id)
+            self.update_tags(context, parent, parent_id, {'tags': tags})
+        return id
 
     def update_tags(self, context, parent, parent_id, body):
         """Add multiple tags to a resource.
