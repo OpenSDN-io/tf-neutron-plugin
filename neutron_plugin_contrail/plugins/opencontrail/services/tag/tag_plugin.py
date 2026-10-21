@@ -39,15 +39,29 @@ def _install_contrail_tag_controller(ext_mgr):
                     "neutron tag API will not work on OpenSDN")
         return False
 
-    def _get_resource_info(self, context, kwargs):
-        # keep URL parent_id, project from context (skip stock's
-        # neutron-DB lookup)
+    def _get_resource_info(self, context, kwargs, tags=None):
+        # Skip the Neutron DB lookup: OpenSDN parents live in VNC.
+        # Before https://review.opendev.org/c/openstack/neutron/+/935883
+        # (OSSA-2024-005) ResourceInfo is a 5-tuple and callers omit tags.
+        # That change, in 2025.1 and in later point releases of older
+        # branches, passes tags= and expects obj to be a dict.
         for key in kwargs:
             for parent_type in self.supported_resources:
                 if (key == self.supported_resources[parent_type] + '_id' and
                         kwargs[key]):
+                    parent_id = kwargs[key]
+                    if 'obj' in tagging.ResourceInfo._fields:
+                        obj = {
+                            'id': parent_id,
+                            'project_id': context.project_id,
+                            'attributes_to_update': [tagging.TAGS],
+                        }
+                        if tags is not None:
+                            obj[tagging.TAGS] = tags
+                        return tagging.ResourceInfo(
+                            context.project_id, parent_type, obj)
                     return tagging.ResourceInfo(
-                        context.project_id, parent_type, kwargs[key],
+                        context.project_id, parent_type, parent_id,
                         None, None)
         return tagging.EMPTY_RESOURCE_INFO
 
@@ -91,6 +105,15 @@ class TagPlugin(tagging.TagPluginBase):
     def _core_plugin(self):
         return directory.get_plugin()
 
+    def _tag_list(self, context, parent_id):
+        filters = {'parent_id': parent_id}
+        # core _list_resource signature is (res_type, context, filters, fields)
+        listed = self._core_plugin._list_resource(
+            'tags', context, filters, None) or []
+        if isinstance(listed, dict):
+            listed = listed.get(tagging.TAGS) or []
+        return list(listed)
+
     def get_tags(self, context, parent, parent_id):
         """Get tags for resource.
         # GET /v2.0/networks/{network_id}/tags
@@ -100,9 +123,8 @@ class TagPlugin(tagging.TagPluginBase):
         :param parent_id: Tagged neutron resource id
         :return:
         """
-        filters = {'parent_id': parent_id}
-        # core _list_resource signature is (res_type, context, filters, fields)
-        return self._core_plugin._list_resource('tags', context, filters, None)
+        # 2025.1 TaggingController.update() reads get_tags()['tags'].
+        return {tagging.TAGS: self._tag_list(context, parent_id)}
 
     def get_tag(self, context, parent, parent_id, id):
         """Get tag for resource.
@@ -115,7 +137,7 @@ class TagPlugin(tagging.TagPluginBase):
         :param id: Tag id
         :return:
         """
-        if id not in (self.get_tags(context, parent, parent_id) or []):
+        if id not in self._tag_list(context, parent_id):
             raise tagging.TagNotFound(tag=id)
 
     def update_tag(self, context, parent, parent_id, id):
@@ -130,7 +152,7 @@ class TagPlugin(tagging.TagPluginBase):
         :return:
         """
         # backend CREATE replaces the whole set, so union with current tags
-        tags = list(self.get_tags(context, parent, parent_id) or [])
+        tags = self._tag_list(context, parent_id)
         if id not in tags:
             tags.append(id)
             self.update_tags(context, parent, parent_id, {'tags': tags})
