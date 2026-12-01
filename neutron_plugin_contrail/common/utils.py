@@ -11,10 +11,11 @@
 #    WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
 #    License for the specific language governing permissions and limitations
 #    under the License.
-import requests
 from urllib.parse import urlparse
 
+from keystoneauth1 import loading as ks_loading
 from oslo_config import cfg
+import requests
 from vnc_api.vnc_api import VncApi
 
 from neutron_plugin_contrail.common import constants
@@ -145,25 +146,100 @@ def vnc_api_is_authenticated(api_server_ips):
                         'API server addresses: {}'.format(str(api_server_ips)))
 
 
-def get_keystone_auth_info():
-    try:
-        admin_user = cfg.CONF.keystone_authtoken.username
-    except cfg.NoSuchOptError:
-        admin_user = cfg.CONF.keystone_authtoken.admin_user
-    try:
-        admin_password = cfg.CONF.keystone_authtoken.password
-    except cfg.NoSuchOptError:
-        admin_password = cfg.CONF.keystone_authtoken.admin_password
-    try:
-        admin_tenant_name = cfg.CONF.keystone_authtoken.project_name
-    except cfg.NoSuchOptError:
-        admin_tenant_name = cfg.CONF.keystone_authtoken.admin_tenant_name
-    try:
-        domain_name = cfg.CONF.keystone_authtoken.project_domain_name
-    except cfg.NoSuchOptError:
-        domain_name = 'default'
+def _get_keystone_token_url(auth_url):
+    """Return the token endpoint matching a Keystone authentication URL."""
+    auth_url = auth_url.rstrip('/')
+    path = urlparse(auth_url).path.rstrip('/')
 
-    return (admin_user, admin_password, admin_tenant_name, domain_name)
+    if path.endswith('/v2.0'):
+        return '%s/tokens' % auth_url
+    if path.endswith('/v3/auth/tokens'):
+        return auth_url
+    if path.endswith('/v3'):
+        return '%s/auth/tokens' % auth_url
+    return '%s/v3/auth/tokens' % auth_url
+
+
+def get_keystone_auth_info(keystone_config=None, modern=None):
+    keystone_config = keystone_config or cfg.CONF.keystone_authtoken
+    if modern is None:
+        modern = bool(getattr(keystone_config, 'auth_type', None))
+
+    if not modern:
+        return (
+            getattr(keystone_config, 'admin_user', None),
+            getattr(keystone_config, 'admin_password', None),
+            getattr(keystone_config, 'admin_tenant_name', None),
+            'default',
+        )
+
+    user_domain = getattr(keystone_config, 'user_domain_name', None) or 'Default'
+    project_domain = (getattr(keystone_config, 'project_domain_name', None) or
+                      'Default')
+    if user_domain != project_domain:
+        raise cfg.ConfigFileValueError(
+            'VncApi requires user_domain_name and project_domain_name to match')
+    return (
+        getattr(keystone_config, 'username', None),
+        getattr(keystone_config, 'password', None),
+        getattr(keystone_config, 'project_name', None),
+        project_domain,
+    )
+
+
+def _get_legacy_keystone_token_url(keystone_config):
+    identity_uri = getattr(keystone_config, 'identity_uri', None)
+    if not identity_uri:
+        prefix = (keystone_config.auth_admin_prefix or '').strip('/')
+        identity_uri = '%s://%s:%s/%s' % (
+            keystone_config.auth_protocol, keystone_config.auth_host,
+            keystone_config.auth_port, prefix,
+        )
+
+    identity_uri = identity_uri.rstrip('/')
+    if not (constants.KEYSTONE_V2_REGEX.search(identity_uri) or
+            constants.KEYSTONE_V3_REGEX.search(identity_uri)):
+        version = (keystone_config.auth_version or
+                   constants.KEYSTONE_V2_API_VERSION)
+        identity_uri = '%s/%s' % (identity_uri, version.strip('/'))
+    if constants.KEYSTONE_V3_REGEX.search(identity_uri):
+        return _get_keystone_token_url(identity_uri)
+    return '%s/tokens' % identity_uri
+
+
+def _get_vnc_keystone_options(token_url_override):
+    kcfg = cfg.CONF.keystone_authtoken
+    modern = bool(getattr(kcfg, 'auth_type', None))
+    if modern:
+        # The loader registers auth_url and the credential options on demand.
+        ks_loading.load_auth_from_conf_options(cfg.CONF, 'keystone_authtoken')
+        token_url = token_url_override or _get_keystone_token_url(kcfg.auth_url)
+    else:
+        token_url = token_url_override or _get_legacy_keystone_token_url(kcfg)
+
+    endpoint = urlparse(token_url)
+    port = endpoint.port
+    if port is None and modern:
+        port = 443 if endpoint.scheme == 'https' else 80
+    username, password, project_name, domain_name = get_keystone_auth_info(
+        kcfg, modern=modern)
+
+    return dict(
+        auth_type=constants.KEYSTONE_AUTH,
+        auth_protocol=endpoint.scheme,
+        auth_host=endpoint.hostname,
+        auth_port=port,
+        auth_url=endpoint.path,
+        auth_token_url=token_url,
+        kscafile=kcfg.cafile,
+        kscertfile=kcfg.certfile,
+        kskeyfile=kcfg.keyfile,
+        ksinsecure=getattr(kcfg, 'insecure', False),
+        username=username,
+        password=password,
+        tenant_name=project_name,
+        domain_name=domain_name,
+    )
 
 
 def get_vnc_api_instance(wait_for_connect=True):
@@ -178,122 +254,29 @@ def get_vnc_api_instance(wait_for_connect=True):
         503
     :returns: VncApi object instance
     """
-    api_server_host = cfg.CONF.APISERVER.api_server_ip.split()
-    api_server_port = cfg.CONF.APISERVER.api_server_port
-    api_server_base_url = cfg.CONF.APISERVER.api_server_base_url
-    api_server_use_ssl = cfg.CONF.APISERVER.use_ssl
-    api_server_ca_file = cfg.CONF.APISERVER.cafile
-    api_server_cert_file = cfg.CONF.APISERVER.certfile
-    api_server_key_file = cfg.CONF.APISERVER.keyfile
+    api_config = cfg.CONF.APISERVER
+    api_server_host = api_config.api_server_ip.split()
 
-    # If VNC API needs authentication, use the same authentication strategy
-    # than Neutron (default to Keystone). If not, don't provide credentials.
+    auth_options = {'auth_type': 'noauth'}
     if vnc_api_is_authenticated(api_server_host):
         auth_strategy = cfg.CONF.auth_strategy
         if auth_strategy not in VncApi.AUTHN_SUPPORTED_STRATEGIES:
             raise c_exc.AuthStrategyNotSupported(auth_strategy=auth_strategy)
-        auth_strategy = constants.KEYSTONE_AUTH
-    else:
-        auth_strategy = 'noauth'
-
-    identity_uri = None
-    auth_token_url = None
-    auth_protocol = None
-    auth_host = None
-    auth_port = None
-    auth_url = None
-    auth_version = None
-    auth_cafile = None
-    auth_certfile = None
-    auth_keyfile = None
-    admin_user = None
-    admin_password = None
-    admin_tenant_name = None
-    domain_name = None
-    if auth_strategy == constants.KEYSTONE_AUTH:
-        try:
-            ks_auth_url = cfg.CONF.keystone_authtoken.auth_url
-        except cfg.NoSuchOptError:
-            ks_auth_url = None
-        # If APISERV.auth_token_url is define prefer it to keystone_authtoken
-        # section
-        auth_token_url = cfg.CONF.APISERVER.auth_token_url
-        if auth_token_url is not None:
-            auth_token_url_parsed = urlparse(auth_token_url)
-            auth_protocol = auth_token_url_parsed.scheme
-            auth_host = auth_token_url_parsed.hostname
-            auth_port = auth_token_url_parsed.port
-            auth_url = auth_token_url_parsed.path
-        elif ks_auth_url:
-            # If keystone_authtoken.auth_url is defined, prefer it to
-            # keystone_authtoken.identity_uri
-            auth_url_parsed = urlparse(ks_auth_url)
-            auth_protocol = auth_url_parsed.scheme
-            auth_host = auth_url_parsed.hostname
-            auth_port = auth_url_parsed.port
-        else:
-            # If keystone_authtoken.identity_uri is define, prefer it to
-            # specific authtoken parameters
-            identity_uri = cfg.CONF.keystone_authtoken.identity_uri
-            if identity_uri is not None:
-                identity_uri_parsed = urlparse(identity_uri)
-                auth_protocol = identity_uri_parsed.scheme
-                auth_host = identity_uri_parsed.hostname
-                auth_port = identity_uri_parsed.port
-                auth_admin_prefix = identity_uri_parsed.path
-            else:
-                auth_protocol = cfg.CONF.keystone_authtoken.auth_protocol
-                auth_host = cfg.CONF.keystone_authtoken.auth_host
-                auth_port = cfg.CONF.keystone_authtoken.auth_port
-                auth_admin_prefix =\
-                    cfg.CONF.keystone_authtoken.auth_admin_prefix
-                identity_uri = '%s://%s:%s/%s' % (auth_protocol, auth_host,
-                                                  auth_port, auth_admin_prefix)
-            # If no Keystone API version is define in indentiy_uri or in
-            # specific param auth_version, use version 2.0.
-            if constants.KEYSTONE_V2_REGEX.search(identity_uri):
-                auth_version = constants.KEYSTONE_V2_API_VERSION
-                auth_token_url = '%s/tokens' % (identity_uri)
-            elif constants.KEYSTONE_V3_REGEX.search(identity_uri):
-                auth_version = constants.KEYSTONE_V3_API_VERSION
-                auth_token_url = '%s/tokens' % (identity_uri)
-            else:
-                auth_version = cfg.CONF.keystone_authtoken.auth_version or \
-                    constants.KEYSTONE_V2_API_VERSION
-                auth_token_url = '%s/%s/tokens' % (identity_uri, auth_version)
-            auth_url = '%s/%s/tokens' % (auth_admin_prefix, auth_version)
-        auth_cafile = cfg.CONF.keystone_authtoken.cafile
-        auth_certfile = cfg.CONF.keystone_authtoken.certfile
-        auth_keyfile = cfg.CONF.keystone_authtoken.keyfile
-        (admin_user,
-         admin_password,
-         admin_tenant_name,
-         domain_name) = get_keystone_auth_info()
+        auth_options = _get_vnc_keystone_options(api_config.auth_token_url)
 
     return VncApi(
         api_server_host=api_server_host,
-        api_server_port=api_server_port,
-        api_server_url=api_server_base_url,
-        api_server_use_ssl=api_server_use_ssl,
-        apicafile=api_server_ca_file,
-        apicertfile=api_server_cert_file,
-        apikeyfile=api_server_key_file,
-        auth_type=auth_strategy,
-        auth_protocol=auth_protocol,
-        auth_host=auth_host,
-        auth_port=auth_port,
-        auth_url=auth_url,
-        auth_token_url=auth_token_url,
-        kscafile=auth_cafile,
-        kscertfile=auth_certfile,
-        kskeyfile=auth_keyfile,
-        username=admin_user,
-        password=admin_password,
-        tenant_name=admin_tenant_name,
-        domain_name=domain_name,
+        api_server_port=api_config.api_server_port,
+        api_server_url=api_config.api_server_base_url,
+        api_server_use_ssl=api_config.use_ssl,
+        apicafile=api_config.cafile,
+        apicertfile=api_config.certfile,
+        apikeyfile=api_config.keyfile,
+        apiinsecure=api_config.insecure,
         wait_for_connect=wait_for_connect,
-        connection_timeout=cfg.CONF.APISERVER.connection_timeout,
-        timeout=cfg.CONF.APISERVER.timeout,
+        connection_timeout=api_config.connection_timeout,
+        timeout=api_config.timeout,
+        **auth_options,
     )
 
 
