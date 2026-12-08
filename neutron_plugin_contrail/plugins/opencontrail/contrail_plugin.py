@@ -14,7 +14,10 @@
 #
 # @author: Hampapur Ajay, Praneet Bachheti, Rudra Rugge, Atul Moghe
 import collections
+from urllib.parse import urlparse
 
+from keystoneauth1 import loading as ks_loading
+from keystoneauth1 import session
 import requests
 
 try:
@@ -63,6 +66,16 @@ _NET_MEMO_MAX = 256  # max concurrent request_ids retained; internal cap, not tu
 _NET_MEMO = collections.OrderedDict()
 
 
+def _build_cert_bundle(config, bundle_path, use_ssl):
+    if not use_ssl or not config.cafile:
+        return None
+
+    certs = [config.cafile]
+    if config.certfile and config.keyfile:
+        certs = [config.certfile, config.keyfile, config.cafile]
+    return vncutils.getCertKeyCaBundle(bundle_path, certs)
+
+
 class InvalidContrailExtensionError(ServiceUnavailable):
     message = "Invalid Contrail Extension: %(ext_name) %(ext_class)"
 
@@ -72,90 +85,61 @@ class NeutronPluginContrailCoreV2(plugin_base.NeutronPluginContrailCoreBase):
     PLUGIN_URL_PREFIX = '/neutron'
 
     def _build_auth_details(self):
-        # keystone
         self._authn_token = None
+        self.ks_sess = None
         if cfg.CONF.auth_strategy == 'keystone':
-            kcfg = cfg.CONF.keystone_authtoken
+            self._build_keystone_auth(cfg.CONF.keystone_authtoken)
+        self._build_api_server_tls(cfg.CONF.APISERVER)
 
-            # Keystone SSL Support
-            self._ksinsecure = kcfg.insecure
-            kscertfile = kcfg.certfile
-            kskeyfile = kcfg.keyfile
-            kscafile = kcfg.cafile
-
-            self._use_ks_certs = False
-            if (cfg.CONF.keystone_authtoken.auth_protocol ==
-                    _DEFAULT_SECURE_SERVER_CONNECT and kscafile):
-                certs = [kscafile]
-                if kscertfile and kskeyfile:
-                    certs = [kscertfile, kskeyfile, kscafile]
-                self._kscertbundle = vncutils.getCertKeyCaBundle(
-                    _DEFAULT_KS_CERT_BUNDLE, certs)
-                self._use_ks_certs = True
-
-            auth_uri = kcfg.auth_uri or ''
-            try:
-                auth_type = kcfg.auth_type
-            except cfg.NoSuchOptError:
-                auth_type = None
-            auth_version = kcfg.auth_version
-            self.ks_sess = None
-            if ('v2.0' in auth_uri.split('/') or
-                    auth_version == 'v2.0' or
-                    not auth_type):
-                body = '{"auth":{"passwordCredentials":{'
-                body += ' "username": "%s",' % (kcfg.admin_user)
-                body += ' "password": "%s"},' % (kcfg.admin_password)
-                body += ' "tenantName":"%s"}}' % (kcfg.admin_tenant_name)
-
-                self._authn_body = body
-                self._authn_token = cfg.CONF.keystone_authtoken.admin_token
-                try:
-                    auth_token_url = cfg.CONF.APISERVER.auth_token_url
-                except cfg.NoSuchOptError:
-                    auth_token_url = None
-
-                if auth_token_url:
-                    self._keystone_url = auth_token_url
-                else:
-                    self._keystone_url = "%s://%s:%s%s" % (
-                        cfg.CONF.keystone_authtoken.auth_protocol,
-                        cfg.CONF.keystone_authtoken.auth_host,
-                        cfg.CONF.keystone_authtoken.auth_port,
-                        "/v2.0/tokens")
-            else:
-                from keystoneauth1 import session
-                from keystoneauth1 import loading as ks_loading
-                self.auth_plugin = ks_loading.load_auth_from_conf_options(
-                    cfg.CONF, 'keystone_authtoken')
-                if self._ksinsecure:
-                    self.ks_sess = session.Session(auth=self.auth_plugin, verify=False)
-                elif not self._ksinsecure and self._use_ks_certs:
-                    self.ks_sess = session.Session(auth=self.auth_plugin,
-                                                   verify=self._kscertbundle)
-                else:
-                    self.ks_sess = session.Session(auth=self.auth_plugin)
-
-        # API Server SSL support
-        self._apiusessl = cfg.CONF.APISERVER.use_ssl
-        self._apiinsecure = cfg.CONF.APISERVER.insecure
-        apicertfile = cfg.CONF.APISERVER.certfile
-        apikeyfile = cfg.CONF.APISERVER.keyfile
-        apicafile = cfg.CONF.APISERVER.cafile
-
-        if self._apiusessl:
-            self._apiserverconnect = _DEFAULT_SECURE_SERVER_CONNECT
+    def _build_keystone_auth(self, kcfg):
+        modern = bool(getattr(kcfg, 'auth_type', None))
+        if modern:
+            self.auth_plugin = ks_loading.load_auth_from_conf_options(
+                cfg.CONF, 'keystone_authtoken')
+            auth_url = getattr(kcfg, 'auth_url', None) or ''
+            protocol = urlparse(auth_url).scheme
         else:
-            self._apiserverconnect = _DEFAULT_SERVER_CONNECT
+            self._build_legacy_keystone_auth(kcfg)
+            protocol = urlparse(self._keystone_url).scheme
 
-        self._use_api_certs = False
-        if self._apiusessl and apicafile:
-            certs = [apicafile]
-            if apicertfile and apikeyfile:
-                certs = [apicertfile, apikeyfile, apicafile]
-            self._apicertbundle = vncutils.getCertKeyCaBundle(
-                _DEFAULT_API_CERT_BUNDLE, certs)
-            self._use_api_certs = True
+        self._ksinsecure = kcfg.insecure
+        self._kscertbundle = _build_cert_bundle(
+            kcfg, _DEFAULT_KS_CERT_BUNDLE,
+            use_ssl=protocol == _DEFAULT_SECURE_SERVER_CONNECT)
+        if modern:
+            self.ks_sess = self._create_keystone_session()
+
+    def _build_legacy_keystone_auth(self, kcfg):
+        self._authn_body = json.dumps({
+            'auth': {
+                'passwordCredentials': {
+                    'username': kcfg.admin_user,
+                    'password': kcfg.admin_password,
+                },
+                'tenantName': kcfg.admin_tenant_name,
+            },
+        })
+        self._authn_token = kcfg.admin_token
+        self._keystone_url = getattr(cfg.CONF.APISERVER, 'auth_token_url', None)
+        if not self._keystone_url:
+            self._keystone_url = '%s://%s:%s/v2.0/tokens' % (
+                kcfg.auth_protocol, kcfg.auth_host, kcfg.auth_port)
+
+    def _create_keystone_session(self):
+        if self._ksinsecure:
+            return session.Session(auth=self.auth_plugin, verify=False)
+        if self._kscertbundle:
+            return session.Session(auth=self.auth_plugin,
+                                   verify=self._kscertbundle)
+        return session.Session(auth=self.auth_plugin)
+
+    def _build_api_server_tls(self, api_config):
+        self._apiinsecure = api_config.insecure
+        self._apiserverconnect = (_DEFAULT_SECURE_SERVER_CONNECT
+                                  if api_config.use_ssl
+                                  else _DEFAULT_SERVER_CONNECT)
+        self._apicertbundle = _build_cert_bundle(
+            api_config, _DEFAULT_API_CERT_BUNDLE, use_ssl=api_config.use_ssl)
 
     def get_token(self):
         authn_token = None
@@ -170,7 +154,7 @@ class NeutronPluginContrailCoreV2(plugin_base.NeutronPluginContrailCoreBase):
             }
             if self._ksinsecure:
                 kwargs['verify'] = False
-            elif not self._ksinsecure and self._use_ks_certs:
+            elif self._kscertbundle:
                 kwargs['verify'] = self._kscertbundle
             response = requests.post(self._keystone_url, **kwargs)
             if (response.status_code == requests.codes.ok):
@@ -189,7 +173,7 @@ class NeutronPluginContrailCoreV2(plugin_base.NeutronPluginContrailCoreBase):
         }
         if self._apiinsecure:
             kwargs['verify'] = False
-        elif not self._apiinsecure and self._use_api_certs:
+        elif self._apicertbundle:
             kwargs['verify'] = self._apicertbundle
         response = requests.post(url, **kwargs)
         if (response.status_code == requests.codes.unauthorized) and retry:
